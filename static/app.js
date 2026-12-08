@@ -203,15 +203,39 @@
       refreshJobHistory();
     });
 
-    // Mode tabs (Database Search vs File Upload)
+    // Mode tabs (Search by Applicant vs Paste Patent List vs Upload Patent Files)
     document.querySelectorAll(".mode-tab").forEach((tab) => {
       tab.addEventListener("click", () => {
         document.querySelectorAll(".mode-tab").forEach((t) => t.classList.remove("active"));
         tab.classList.add("active");
-        const isSearch = tab.dataset.tab === "search-tab";
-        $("form-create-job").classList.toggle("hidden", !isSearch);
-        $("form-upload-job").classList.toggle("hidden", isSearch);
+        const mode = tab.dataset.tab;
+        $("form-create-job").classList.toggle("hidden", mode !== "search-tab");
+        $("form-paste-job").classList.toggle("hidden", mode !== "paste-tab");
+        $("form-upload-job").classList.toggle("hidden", mode !== "upload-tab");
       });
+    });
+
+    // Live Patent Number Detector on Paste Tab
+    const pasteArea = $("paste-patent-list");
+    const updatePastePreview = () => {
+      const pubs = parsePatentNumbersClientSide(pasteArea.value);
+      const badge = $("paste-count-badge");
+      const chipsEl = $("paste-preview-chips");
+      badge.textContent = `${fmtInt(pubs.length)} patent number${pubs.length === 1 ? "" : "s"} detected`;
+      badge.classList.toggle("ready", pubs.length > 0);
+      if (pubs.length === 0) {
+        chipsEl.innerHTML = "";
+        return;
+      }
+      const shown = pubs.slice(0, 14).map((p) => `<span class="paste-chip">${escapeHtml(p)}</span>`).join("");
+      const more = pubs.length > 14 ? `<span class="paste-chip">+${pubs.length - 14} more</span>` : "";
+      chipsEl.innerHTML = shown + more;
+    };
+    pasteArea.addEventListener("input", updatePastePreview);
+    $("btn-clear-paste").addEventListener("click", () => {
+      pasteArea.value = "";
+      updatePastePreview();
+      pasteArea.focus();
     });
 
     // Sample size slider + quick chips
@@ -283,6 +307,50 @@
       } finally {
         btn.disabled = false;
         btn.textContent = "Run Rolling TM Simulation";
+      }
+    });
+
+    // Submit Pasted Patent / Job List
+    $("form-paste-job").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const clientName = $("paste-client-name").value.trim();
+      const rawList = $("paste-patent-list").value.trim();
+      if (!rawList) return;
+
+      const detected = parsePatentNumbersClientSide(rawList);
+      if (detected.length === 0) {
+        alert("No valid utility patent publication numbers detected. Please check your pasted list.");
+        return;
+      }
+
+      const payload = {
+        client_name: clientName || `Patent Batch (${detected.length} Jobs)`,
+        raw_patent_list: rawList,
+        sample_size: Math.min(150, detected.length),
+        language: $("paste-language").value,
+        data_source: $("paste-data-source").value,
+        include_rte: $("paste-include-rte").checked,
+      };
+
+      const btn = $("btn-submit-paste");
+      btn.disabled = true;
+      btn.textContent = `Loading ${detected.length} Patents...`;
+      try {
+        const resp = await fetch("/api/jobs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          alert(data.error || "Failed to start patent batch job.");
+          return;
+        }
+        await refreshJobHistory();
+        await openJobView(data.id);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Load Patents & Run TM Simulation";
       }
     });
 
@@ -424,7 +492,9 @@
     const s = job.summary || {};
     $("res-client-title").textContent = job.client_name;
     const srcLabel = job.data_source_used || job.data_source_requested;
-    $("res-meta-line").textContent = `${srcLabel} • ${job.language} • ${job.rows.length || job.sample_size} Patents (1 per Family)`;
+    const isDirectOrUpload = /Pasted Patent List|Direct Patent List|Uploaded Files/i.test(srcLabel);
+    const famTag = isDirectOrUpload ? "" : " (1 per Family)";
+    $("res-meta-line").textContent = `${srcLabel} • ${job.language} • ${job.rows.length || job.sample_size} Patents${famTag}`;
 
     $("res-rte-toggle").checked = Boolean(job.include_rte);
     $("btn-download-report").href = `/api/jobs/${job.id}/report.pdf?include_rte=${Boolean(job.include_rte)}`;
@@ -657,6 +727,52 @@
     } else {
       tfoot.innerHTML = "";
     }
+  }
+
+  const EXCLUDED_KINDS = new Set([
+    "A3", "A4", "A8", "A9", "B8", "B9", "C8", "C9", "D0", "H", "H1", "M", "T3", "T4", "T5",
+  ]);
+  const OFFICE_PAT = "WO|EP|US|KR|JP|CN|DE|FR|GB|ES|IT|NL|SE|CH|AT|BE|DK|FI|NO|CA|AU|NZ|TW|BR|MX|IN|RU|IL|SG";
+  const THOUSANDS_RE = new RegExp(`\\b(${OFFICE_PAT})([ ]*\\d{1,3}),(\\d{3})(?:,(\\d{3}))?(?![,\\d])`, "gi");
+  const ENTRY_PUB_RE = new RegExp(
+    `(?<![A-Z0-9])(${OFFICE_PAT})[ /.-]*(\\d(?:[ /.-]?\\d){5,14})(?:[ /.-]*([A-Z]\\d{0,2}))?(?![A-Z0-9])`,
+    "gi"
+  );
+
+  function parsePatentNumbersClientSide(raw) {
+    if (!raw || !raw.trim()) return [];
+    const pre = raw.replace(THOUSANDS_RE, (_, cc, g1, g2, g3) => `${cc}${g1}${g2}${g3 || ""}`);
+    const stemToPub = new Map();
+    const orderedStems = [];
+
+    for (const cell of pre.split(/[\r\n,;\t|]+/)) {
+      const s = cell.trim();
+      if (!s) continue;
+      ENTRY_PUB_RE.lastIndex = 0;
+      let m;
+      while ((m = ENTRY_PUB_RE.exec(s)) !== null) {
+        const cc = m[1].toUpperCase();
+        let digits = m[2].replace(/\D+/g, "");
+        const kind = (m[3] || "").toUpperCase();
+        if (cc === "KR" && digits.length === 13 && (digits.startsWith("1020") || digits.startsWith("1019"))) {
+          digits = digits.slice(2);
+        }
+        if (digits.length < 6) continue;
+        if (kind.startsWith("S") || kind.startsWith("F") || kind.startsWith("P") || EXCLUDED_KINDS.has(kind)) continue;
+        if (cc === "KR" && digits.startsWith("30")) continue;
+        if (cc === "CN" && digits.startsWith("30") && digits.length >= 9) continue;
+
+        const stem = `${cc}${digits}`;
+        const pub = `${cc}${digits}${kind}`;
+        if (!stemToPub.has(stem)) {
+          stemToPub.set(stem, pub);
+          orderedStems.push(stem);
+        } else if (kind && stemToPub.get(stem) === stem) {
+          stemToPub.set(stem, pub);
+        }
+      }
+    }
+    return orderedStems.map((st) => stemToPub.get(st));
   }
 
   function escapeHtml(str) {

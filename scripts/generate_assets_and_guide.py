@@ -410,23 +410,30 @@ def generate_word_user_guide(icon_png: Path) -> Path:
     # 03 Running an Assessment
     # -------------------------------------------------------------------------
     _add_rws_heading(doc, "03", "Running a Client Assessment")
-    p_opt = doc.add_paragraph("You can assess a client portfolio using live EPO OPS v3.2 retrieval (with hybrid full-text fallback), explicit patent numbers, or uploaded files:")
+    p_opt = doc.add_paragraph("You can assess a client portfolio using any of three tabs depending on your workflow:")
     p_opt.paragraph_format.space_after = Pt(6)
 
     _add_bullet(
         doc,
-        "Option A — Search Patent Database (EPO OPS v3.2 + Smart Cache): ",
+        "Option A — Search by Applicant (EPO OPS v3.2 + Smart Cache): ",
         "Enter the Client / Applicant Name (e.g., AstraZeneca, Procter & Gamble, Siemens) and select the Source Language "
         "(EN, DE, FR, ES, JA, ZH, or KO). Click 'Verify Entities' to preview matching INPADOC legal entity names and "
-        "tick the subsidiaries you want included (or paste explicit publication numbers like EP4200317A1, WO2025110491A1). "
-        "Choose the sample size (typically 25–50; strictly 1 publication per INPADOC patent family is selected) and click "
-        "'Run Rolling TM Simulation'. Non-specification anomalies—such as Industrial Designs / Design Patents (e.g., CA...S, "
-        "USD...S1, CN...S), Plant Patents, search-report-only filings (A3/A4), and title/abstract-only stubs (< 250 words)—are "
-        "automatically excluded so every row is a genuine full-text utility specification.",
+        "tick the subsidiaries you want included. Choose the sample size (typically 25–50; strictly 1 publication per "
+        "INPADOC patent family is selected) and click 'Run Rolling TM Simulation'. Non-specification anomalies—such as "
+        "Industrial Designs (CA...S, USD...S1, CN...S), Plant Patents, search reports (A3/A4), and stubs (< 250 words)—are "
+        "automatically excluded.",
     )
     _add_bullet(
         doc,
-        "Option B — Upload Patent Files (.zip / .docx / .xml / .txt): ",
+        "Option B — Paste Patent / Job List: ",
+        "Switch to the 'Paste Patent / Job List' tab when you already have a list of patent numbers from an RFP or "
+        "completed RWS job spreadsheet. Enter the Client / Project Name, paste the publication numbers (one per line, "
+        "comma-separated, URLs, or copied straight from Excel job rows—including formatted numbers like WO 2025/110491 A1, "
+        "EP 4 200 317 A1, or US 11,912,345 B2), verify the live detected count, and click 'Load Patents & Run TM Simulation'.",
+    )
+    _add_bullet(
+        doc,
+        "Option C — Upload Patent Files (.zip / .docx / .xml / .txt): ",
         "Switch to the 'Upload Patent Files' tab if you already have a folder or .zip bundle of client patents "
         "(such as exports from WIPO PATENTSCOPE or PatBase). Select the .zip archive or multiple .docx/.xml/.txt "
         "files and click 'Upload & Analyze Batch'.",

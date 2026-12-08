@@ -89,7 +89,8 @@
         </div>
 
         <div class="mode-tabs">
-          <button class="mode-tab active" data-tab="search-tab">Search Patent Database</button>
+          <button class="mode-tab active" data-tab="search-tab">Search by Applicant</button>
+          <button class="mode-tab" data-tab="paste-tab">Paste Patent / Job List</button>
           <button class="mode-tab" data-tab="upload-tab">Upload Patent Files (.zip / .docx / .xml / .txt)</button>
         </div>
 
@@ -97,12 +98,12 @@
         <form id="form-create-job" class="card form-card">
           <div class="form-row">
             <div class="form-group flex-2">
-              <label for="input-client-name">Client / Applicant Name (or Patent Publication Numbers)</label>
+              <label for="input-client-name">Client / Applicant Name</label>
               <div class="input-with-btn">
                 <input
                   type="text"
                   id="input-client-name"
-                  placeholder="e.g., AstraZeneca, Procter &amp; Gamble, or WO2025110491A1, EP4200317A1..."
+                  placeholder="e.g., AstraZeneca, Procter &amp; Gamble, Siemens, Novartis..."
                   required
                   autocomplete="off"
                 />
@@ -110,7 +111,7 @@
                   Verify Entities
                 </button>
               </div>
-              <span class="field-hint">Enter a client name (click <em>Verify Entities</em> to select legal entity spellings) or paste publication numbers directly.</span>
+              <span class="field-hint">Enter a client name and click <em>Verify Entities</em> to preview &amp; select legal entity spellings.</span>
             </div>
 
             <div class="form-group">
@@ -188,7 +189,84 @@
           </div>
         </form>
 
-        <!-- Tab B: File Upload -->
+        <!-- Tab B: Paste Patent / Job List -->
+        <form id="form-paste-job" class="card form-card hidden">
+          <div class="form-row">
+            <div class="form-group flex-2">
+              <label for="paste-client-name">Client / Project Name (for Assessment &amp; PDF Report Header)</label>
+              <input
+                type="text"
+                id="paste-client-name"
+                placeholder="e.g., AstraZeneca — Completed Jobs Batch"
+                required
+                autocomplete="off"
+              />
+            </div>
+
+            <div class="form-group">
+              <label for="paste-language">Source Language</label>
+              <select id="paste-language">
+                <option value="EN" selected>English (EN)</option>
+                <option value="DE">German (DE)</option>
+                <option value="FR">French (FR)</option>
+                <option value="ES">Spanish (ES)</option>
+                <option value="JA">Japanese (JA)</option>
+                <option value="ZH">Chinese (ZH)</option>
+                <option value="KO">Korean (KO)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <div class="paste-label-row">
+              <label for="paste-patent-list">Paste Patent / Publication Numbers (or Job Sheet Rows)</label>
+              <div>
+                <span id="paste-count-badge" class="paste-count-badge">0 patent numbers detected</span>
+                <button type="button" id="btn-clear-paste" class="btn-link" style="margin-left:8px;">Clear</button>
+              </div>
+            </div>
+            <textarea
+              id="paste-patent-list"
+              rows="6"
+              placeholder="Paste publication numbers — one per line, comma-separated, or copied directly from an Excel job list:&#10;WO2025110491A1&#10;EP 4 200 317 A1&#10;US 2024/0123456 A1"
+              required
+            ></textarea>
+            <span class="field-hint">
+              Supports standard &amp; formatted numbers (<code>WO 2025/110491 A1</code>, <code>EP4200317A1</code>, <code>US 11,912,345 B2</code>), bare numbers, URLs, or multi-column Excel job rows. Duplicate numbers &amp; design stubs are automatically filtered out.
+            </span>
+            <div id="paste-preview-chips" class="paste-preview-chips"></div>
+          </div>
+
+          <div class="form-group" style="max-width:440px;">
+            <label for="paste-data-source">Patent Data Source</label>
+            <select id="paste-data-source">
+              <option value="auto" selected>Auto (EPO OPS v3.2 + Smart Cache &rarr; Google Patents)</option>
+              <option value="epo_ops">EPO Open Patent Services (OPS v3.2 Strict)</option>
+              <option value="google_patents">Google Patents Live (Smart Cache &bull; No Key Needed)</option>
+            </select>
+          </div>
+
+          <div class="rte-toggle-banner">
+            <label class="switch">
+              <input type="checkbox" id="paste-include-rte" />
+              <span class="slider"></span>
+            </label>
+            <div>
+              <div class="rte-title">Flag Removable RTE (Table Whole Numbers &amp; NMR Data Only)</div>
+              <div class="rte-desc">
+                Flags standalone whole numbers inside tables and <sup>1</sup>H/<sup>13</sup>C/<sup>19</sup>F/<sup>31</sup>P NMR spectroscopic blocks as removable RTE.
+              </div>
+            </div>
+          </div>
+
+          <div class="form-footer">
+            <button type="submit" id="btn-submit-paste" class="btn btn-primary btn-lg">
+              Load Patents &amp; Run TM Simulation
+            </button>
+          </div>
+        </form>
+
+        <!-- Tab C: File Upload -->
         <form id="form-upload-job" class="card form-card hidden">
           <div class="form-group">
             <label for="upload-client-name">Client Name (for Assessment &amp; PDF Report Header)</label>

@@ -45,8 +45,17 @@ _LEGAL_SUFFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-_PUB_NUM_TOKEN_RE = re.compile(
-    r"\b(?:WO|EP|US|KR|JP|CN|DE|FR|GB|ES|CA|AU|TW|CH|AT|BE|NL|SE)\s*\d{4,}[A-Z0-9]*\b",
+_OFFICE_CODES_PAT = (
+    "WO|EP|US|KR|JP|CN|DE|FR|GB|ES|IT|NL|SE|CH|AT|BE|DK|FI|NO|CA|AU|NZ|TW|BR|MX|IN|RU|IL|SG"
+)
+_THOUSANDS_COMMA_RE = re.compile(
+    rf"\b({_OFFICE_CODES_PAT})([ ]*\d{{1,3}}),(\d{{3}})(?:,(\d{{3}}))?(?![,\d])",
+    re.IGNORECASE,
+)
+_ENTRY_PUB_RE = re.compile(
+    rf"(?<![A-Z0-9])({_OFFICE_CODES_PAT})"
+    r"[ /.-]*(\d(?:[ /.-]?\d){5,14})"
+    r"(?:[ /.-]*([A-Z]\d{0,2}))?(?![A-Z0-9])",
     re.IGNORECASE,
 )
 
@@ -56,21 +65,74 @@ def _strip_legal_suffix(name: str) -> str:
     return cleaned if len(cleaned) >= 2 else (name or "").strip()
 
 
-def _parse_direct_pub_numbers(raw: str) -> list[str]:
-    """Detect if the user pasted explicit patent publication numbers (e.g. 'WO2025110491A1, EP4200317A1')."""
-    tokens = [re.sub(r"\s+", "", m.group(0)).upper() for m in _PUB_NUM_TOKEN_RE.finditer(raw or "")]
-    if not tokens:
+def _pub_doc_stem(pub_number: str) -> str:
+    """Return canonical country + numeric stem (stripping trailing kind code) for duplicate detection."""
+    clean = re.sub(r"[\s/,.-]+", "", (pub_number or "")).upper()
+    m = re.match(r"^([A-Z]{2}\d+)", clean)
+    return m.group(1) if m else clean
+
+
+def parse_patent_number_list(raw: str) -> list[str]:
+    """Extract and normalize patent publication numbers from a pasted multi-line job list,
+    Excel table paste, comma/semicolon list, or patent URLs.
+    Handles formats like 'WO 2025/110491 A1', 'US 11,912,345 B2', 'EP 4 200 317 A1',
+    'KR 10-2025-0012680 A', bare numbers ('EP4200317'), and Google Patents / Espacenet URLs.
+    Automatically skips design/procedural anomalies and deduplicates repeated stems."""
+    if not raw or not raw.strip():
         return []
-    # Treat as direct pub-number list if >=2 numbers pasted, or if the entire input is 1 publication number
-    stripped = re.sub(r"[\s,;]+", "", raw or "").upper()
-    if len(tokens) >= 2 or (len(tokens) == 1 and stripped == tokens[0]):
-        seen: set[str] = set()
-        out: list[str] = []
-        for t in tokens:
-            if t not in seen:
-                seen.add(t)
-                out.append(t)
-        return out
+
+    # Collapse thousands-separator commas inside US/EP numbers (e.g. 'US 11,912,345 B2' -> 'US 11912345 B2')
+    pre = _THOUSANDS_COMMA_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{m.group(4) or ''}",
+        raw,
+    )
+
+    stem_to_pub: dict[str, str] = {}
+    ordered_stems: list[str] = []
+
+    # Split across lines, tabs, commas, semicolons, and pipes so adjacent columns never merge
+    for cell in re.split(r"[\r\n,;\t|]+", pre):
+        cell_str = cell.strip()
+        if not cell_str:
+            continue
+        for m in _ENTRY_PUB_RE.finditer(cell_str):
+            cc = m.group(1).upper()
+            digits = re.sub(r"\D+", "", m.group(2))
+            kind = (m.group(3) or "").upper()
+
+            # Normalize Korean 'KR 10-YYYY-NNNNNNN' (13 digits starting with 1019/1020) -> 'KRYYYYNNNNNNN'
+            if cc == "KR" and len(digits) == 13 and (digits.startswith("1020") or digits.startswith("1019")):
+                digits = digits[2:]
+
+            if len(digits) < 6:
+                continue
+
+            pub = f"{cc}{digits}{kind}"
+            if _is_excluded_publication(pub, country=cc, doc_number=digits, kind=kind):
+                continue
+
+            stem = f"{cc}{digits}"
+            if stem not in stem_to_pub:
+                stem_to_pub[stem] = pub
+                ordered_stems.append(stem)
+            elif kind and stem_to_pub[stem] == stem:
+                # Upgrade bare stem ('EP4200317') to explicit kind-coded form ('EP4200317A1')
+                stem_to_pub[stem] = pub
+
+    return [stem_to_pub[s] for s in ordered_stems]
+
+
+def _parse_direct_pub_numbers(raw: str) -> list[str]:
+    """Detect if the user pasted explicit patent publication numbers into the single-line search box."""
+    pubs = parse_patent_number_list(raw)
+    if not pubs:
+        return []
+    if len(pubs) >= 2:
+        return pubs
+    # Single pub number: only treat as direct pub if the entire input is essentially that publication number
+    stripped = re.sub(r"[\s/,.;:-]+", "", raw or "").upper()
+    if stripped == pubs[0] or (stripped.startswith("KR10") and stripped.replace("KR10", "KR", 1) == pubs[0]):
+        return pubs
     return []
 
 
@@ -349,6 +411,7 @@ class EPOOPSClient:
         sample_size: int,
         language: str = "EN",
         on_progress: Optional[Callable[[int, int, str], None]] = None,
+        patent_numbers: Optional[list[str]] = None,
     ) -> list[PatentDocument]:
         import datetime as dt
         from app.patent_cache import get_cached_patent, put_cached_patent
@@ -356,11 +419,17 @@ class EPOOPSClient:
         lang_up = language.upper()
         lang_low = language.lower()
 
-        # Support direct patent publication number lists via EPO OPS + Hybrid Fallback too
-        direct_pubs = _parse_direct_pub_numbers(client_name)
-        if direct_pubs:
-            or_pubs = " OR ".join(f"pn={p}" for p in direct_pubs[:50])
-            cql_tiers = [or_pubs]
+        # Support explicit pasted patent / job lists (or numbers pasted directly into client_name)
+        direct_pubs = list(patent_numbers) if patent_numbers else _parse_direct_pub_numbers(client_name)
+        is_explicit_list = bool(direct_pubs)
+        effective_target = len(direct_pubs) if is_explicit_list else sample_size
+
+        if is_explicit_list:
+            # Batch up to 15 publication numbers per EPO OPS CQL query so large pasted lists never exceed CQL limits
+            cql_tiers = [
+                " OR ".join(f"pn={p}" for p in direct_pubs[i : i + 15])
+                for i in range(0, len(direct_pubs), 15)
+            ]
         else:
             raw_names = applicant_variants if applicant_variants else [client_name]
             clean_names = [self._sanitize_cql_term(n) for n in raw_names if self._sanitize_cql_term(n)]
@@ -380,7 +449,7 @@ class EPOOPSClient:
             ]
 
         candidates: list[dict] = []
-        seen_families: set[str] = set()
+        seen_keys: set[str] = set()
 
         async with httpx.AsyncClient() as client:
             for tier_idx, cql in enumerate(cql_tiers):
@@ -393,14 +462,14 @@ class EPOOPSClient:
                             params={"q": cql, "Range": f"{start}-{end}"},
                         )
                     except Exception:
-                        if tier_idx == len(cql_tiers) - 1 and start == 1 and not candidates:
+                        if not is_explicit_list and tier_idx == len(cql_tiers) - 1 and start == 1 and not candidates:
                             raise
                         break
                     if root is None:
                         break
 
                     docs_in_batch = 0
-                    pool_limit = max(sample_size * 2, sample_size + 25)
+                    pool_limit = max(effective_target * 2, effective_target + 25)
                     for exch in root.iter():
                         if self._local_name(exch.tag) != "exchange-document":
                             continue
@@ -418,7 +487,10 @@ class EPOOPSClient:
                         if not fam_id:
                             fam_id = pub_ref
 
-                        if fam_id in seen_families:
+                        # For explicit pasted job lists, deduplicate by document stem (country+digits) so all distinct
+                        # pasted jobs are loaded while avoiding A1+B1 duplicates of the same patent number
+                        dedupe_key = _pub_doc_stem(pub_ref) if is_explicit_list else fam_id
+                        if dedupe_key in seen_keys:
                             continue
 
                         # Extract publication date, title, abstract, applicant
@@ -446,7 +518,7 @@ class EPOOPSClient:
                             elif lname == "applicant-name" and not app_name:
                                 app_name = self._clean_epo_applicant_name("".join(sub.itertext()))
 
-                        seen_families.add(fam_id)
+                        seen_keys.add(dedupe_key)
                         candidates.append({
                             "pub_number": pub_ref,
                             "epodoc": f"{country}{doc_num}.{kind}" if kind else f"{country}{doc_num}",
@@ -456,25 +528,41 @@ class EPOOPSClient:
                             "abstract": abstract_txt,
                             "applicant": app_name or client_name,
                         })
-                        if len(candidates) >= pool_limit:
+                        if not is_explicit_list and len(candidates) >= pool_limit:
                             break
 
-                    if docs_in_batch < 50 or len(candidates) >= pool_limit:
+                    if docs_in_batch < 50 or (not is_explicit_list and len(candidates) >= pool_limit):
                         break
-                if len(candidates) >= sample_size + 15:
+                if not is_explicit_list and len(candidates) >= effective_target + 15:
                     break
 
-            # Sort newest first and iterate until sample_size substantive full-text utility patents are gathered
+            # If any explicitly pasted publication wasn't indexed in EPO OPS biblio yet, include it for hybrid fetch
+            if is_explicit_list:
+                for p in direct_pubs:
+                    stem = _pub_doc_stem(p)
+                    if stem not in seen_keys and not _is_excluded_publication(p):
+                        seen_keys.add(stem)
+                        candidates.append({
+                            "pub_number": p,
+                            "epodoc": p,
+                            "family_id": p,
+                            "pub_date": "",
+                            "title": "",
+                            "abstract": "",
+                            "applicant": client_name,
+                        })
+
+            # Sort newest first and iterate until effective_target substantive full-text utility patents are gathered
             candidates.sort(key=lambda x: x["pub_date"], reverse=True)
 
             gp_fallback = GooglePatentsClient()
             gp_http: Optional[httpx.AsyncClient] = None
             results: list[PatentDocument] = []
-            target_total = min(sample_size, len(candidates))
+            target_total = min(effective_target, len(candidates))
 
             try:
                 for item in candidates:
-                    if len(results) >= sample_size:
+                    if len(results) >= effective_target:
                         break
                     pub = item["pub_number"]
 
@@ -703,24 +791,25 @@ class GooglePatentsClient:
         sample_size: int,
         language: str = "EN",
         on_progress: Optional[Callable[[int, int, str], None]] = None,
+        patent_numbers: Optional[list[str]] = None,
     ) -> list[PatentDocument]:
         import random
         from app.patent_cache import get_cached_patent, put_cached_patent
 
-        # Fast-path: check if user pasted explicit patent publication numbers (e.g. 'WO2025110491A1, EP4200317A1')
-        direct_pubs = _parse_direct_pub_numbers(client_name)
+        # Fast-path: explicit patent / job list (or publication numbers pasted into client_name)
+        direct_pubs = list(patent_numbers) if patent_numbers else _parse_direct_pub_numbers(client_name)
         if direct_pubs:
             candidates = [
-                {"pub_number": p, "family_id": "", "pub_date": "", "title": "", "assignee": "Selected Portfolio"}
-                for p in direct_pubs[: max(sample_size, len(direct_pubs))]
+                {"pub_number": p, "family_id": "", "pub_date": "", "title": "", "assignee": client_name or "Selected Portfolio"}
+                for p in direct_pubs
             ]
-            target_goal = min(sample_size, len(candidates)) if len(direct_pubs) > sample_size else len(candidates)
             return await self._download_candidates_paced(
                 candidates=candidates,
-                target_count=target_goal,
-                client_name="Patent List Portfolio",
+                target_count=len(candidates),
+                client_name=client_name or "Patent List Portfolio",
                 language=language,
                 on_progress=on_progress,
+                dedupe_by_family=False,
             )
 
         gp_lang, countries = _GP_LANG_MAP.get(language.upper(), ("ENGLISH", "WO,EP,US,GB,CA,AU"))
@@ -861,16 +950,22 @@ class GooglePatentsClient:
         client_name: str,
         language: str,
         on_progress: Optional[Callable[[int, int, str], None]] = None,
+        dedupe_by_family: bool = True,
     ) -> list[PatentDocument]:
         """Fetch full-text specifications using local SQLite cache first, then polite rate-paced waves of 2,
-        stopping immediately once target_count distinct full-text families are collected."""
+        stopping immediately once target_count distinct full-text specifications are collected."""
         import random
         from app.patent_cache import get_cached_patent, put_cached_patent
 
         fetched_docs: list[PatentDocument] = []
-        seen_family_ids: set[str] = set()
+        seen_keys: set[str] = set()
         rate_limited = False
         client: Optional[httpx.AsyncClient] = None
+
+        def _make_key(doc_obj: PatentDocument, cand_dict: Optional[dict] = None) -> str:
+            if not dedupe_by_family:
+                return _pub_doc_stem(doc_obj.pub_number)
+            return doc_obj.family_id or (cand_dict or {}).get("family_id") or doc_obj.pub_number
 
         try:
             idx = 0
@@ -886,11 +981,11 @@ class GooglePatentsClient:
                 cached_doc = get_cached_patent(cand["pub_number"], language)
                 if cached_doc is not None:
                     idx += 1
-                    fid = cached_doc.family_id or cand.get("family_id") or cached_doc.pub_number
-                    if fid in seen_family_ids:
+                    dkey = _make_key(cached_doc, cand)
+                    if dkey in seen_keys:
                         continue
                     if _is_substantive_patent_doc(cached_doc):
-                        seen_family_ids.add(fid)
+                        seen_keys.add(dkey)
                         fetched_docs.append(cached_doc)
                         if on_progress:
                             on_progress(
@@ -912,9 +1007,9 @@ class GooglePatentsClient:
                     # Check cache in case second item in wave IS cached
                     c_cached = get_cached_patent(c_item["pub_number"], language)
                     if c_cached is not None:
-                        fid = c_cached.family_id or c_item.get("family_id") or c_cached.pub_number
-                        if fid not in seen_family_ids and _is_substantive_patent_doc(c_cached):
-                            seen_family_ids.add(fid)
+                        dkey = _make_key(c_cached, c_item)
+                        if dkey not in seen_keys and _is_substantive_patent_doc(c_cached):
+                            seen_keys.add(dkey)
                             fetched_docs.append(c_cached)
                             if on_progress:
                                 on_progress(
@@ -956,13 +1051,13 @@ class GooglePatentsClient:
                     if isinstance(res, Exception) or res is None:
                         continue
 
-                    fid = res.family_id or res.pub_number
-                    if fid in seen_family_ids:
+                    dkey = _make_key(res)
+                    if dkey in seen_keys:
                         continue
 
                     if _is_substantive_patent_doc(res):
                         put_cached_patent(res)
-                        seen_family_ids.add(fid)
+                        seen_keys.add(dkey)
                         fetched_docs.append(res)
                         if on_progress:
                             on_progress(
@@ -1000,7 +1095,8 @@ class GooglePatentsClient:
         fallback_title: str = "",
     ) -> Optional[PatentDocument]:
         lang_slug = language.lower()[:2]
-        url = f"https://patents.google.com/patent/{pub_number}/{lang_slug}"
+        resolved_pub = pub_number.strip().upper()
+        url = f"https://patents.google.com/patent/{resolved_pub}/{lang_slug}"
 
         resp = None
         for attempt in range(2):
@@ -1012,7 +1108,18 @@ class GooglePatentsClient:
                     await asyncio.sleep(1.5)
                     continue
                 if resp.status_code != 200 and lang_slug == "en":
-                    resp = await client.get(f"https://patents.google.com/patent/{pub_number}")
+                    resp = await client.get(f"https://patents.google.com/patent/{resolved_pub}")
+                # If user pasted a bare number without a kind code (e.g. 'WO2025110491' or 'EP4200317'), try standard utility kinds
+                if resp.status_code == 404 and re.match(r"^[A-Z]{2}\d+$", resolved_pub):
+                    for kc in ("A1", "B1", "A", "B2", "A2", "C"):
+                        cand_pub = f"{resolved_pub}{kc}"
+                        r2 = await client.get(f"https://patents.google.com/patent/{cand_pub}/{lang_slug}")
+                        if r2.status_code in (429, 503):
+                            raise PermissionError(f"HTTP {r2.status_code}")
+                        if r2.status_code == 200:
+                            resp = r2
+                            resolved_pub = cand_pub
+                            break
                 break
             except PermissionError:
                 raise
@@ -1036,6 +1143,11 @@ class GooglePatentsClient:
         if not pub_date and date_meta and date_meta.get("content"):
             pub_date = date_meta["content"].strip()
 
+        if not applicant or applicant in ("Selected Portfolio", "Patent List Portfolio"):
+            ass_meta = soup.find("meta", attrs={"name": "DC.contributor", "scheme": "assignee"})
+            if ass_meta and ass_meta.get("content"):
+                applicant = ass_meta["content"].strip()
+
         if not family_id:
             fam_sec = soup.find(attrs={"itemprop": "family"})
             if fam_sec:
@@ -1043,7 +1155,7 @@ class GooglePatentsClient:
                 if fam_id_el:
                     family_id = fam_id_el.get_text(strip=True)
         if not family_id:
-            family_id = pub_number
+            family_id = resolved_pub
 
         abst_el = soup.find("section", attrs={"itemprop": "abstract"})
         desc_el = soup.find("section", attrs={"itemprop": "description"})
@@ -1061,7 +1173,7 @@ class GooglePatentsClient:
         claims_txt, claims_cells = _extract_bs4_section_with_tables(claims_el)
 
         return PatentDocument(
-            pub_number=pub_number,
+            pub_number=resolved_pub,
             family_id=family_id,
             pub_date=pub_date,
             title=title,
@@ -1071,7 +1183,7 @@ class GooglePatentsClient:
             description_text=desc_txt,
             claims_text=claims_txt,
             table_cells=abst_cells + desc_cells + claims_cells,
-            source_url=f"https://patents.google.com/patent/{pub_number}/{lang_slug}",
+            source_url=f"https://patents.google.com/patent/{resolved_pub}/{lang_slug}",
         )
 
 

@@ -54,9 +54,11 @@ class PatentAnalysisRow(BaseModel):
 
 
 class JobCreateRequest(BaseModel):
-    client_name: str
+    client_name: str = ""
     applicant_variants: list[str] = Field(default_factory=list)
-    sample_size: int = Field(default=30, ge=1, le=80)
+    patent_numbers: list[str] = Field(default_factory=list)
+    raw_patent_list: str = ""
+    sample_size: int = Field(default=30, ge=1, le=150)
     language: str = "EN"
     data_source: Literal["auto", "epo_ops", "google_patents", "demo"] = "auto"
     demo_profile: Literal["pharma", "medtech", "automotive"] = "pharma"
@@ -106,6 +108,7 @@ class AnalysisJob(BaseModel):
     id: str
     client_name: str
     applicant_variants: list[str] = Field(default_factory=list)
+    patent_numbers: list[str] = Field(default_factory=list)
     language: str = "EN"
     sample_size: int = 30
     data_source_requested: str = "auto"

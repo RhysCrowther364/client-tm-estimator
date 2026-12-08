@@ -11,7 +11,7 @@ from starlette.staticfiles import StaticFiles
 from app.config import STATIC_DIR, AppSettings, load_settings, save_settings
 from app.models import JobCreateRequest
 from app.patent_cache import clear_patent_cache, get_cache_stats
-from app.patent_sources import EPOOPSClient, GooglePatentsClient
+from app.patent_sources import EPOOPSClient, GooglePatentsClient, parse_patent_number_list
 from app.pdf_exporter import export_job_to_pdf
 from app.store import JobManager
 
@@ -109,6 +109,13 @@ async def list_jobs_api(request: Request) -> JSONResponse:
     return JSONResponse({"jobs": job_manager.list_jobs()})
 
 
+async def parse_patents_api(request: Request) -> JSONResponse:
+    body = await request.json()
+    raw_text = str(body.get("raw_text") or "")
+    pubs = parse_patent_number_list(raw_text)
+    return JSONResponse({"patent_numbers": pubs, "count": len(pubs)})
+
+
 async def create_job_api(request: Request) -> JSONResponse:
     body = await request.json()
     try:
@@ -116,7 +123,24 @@ async def create_job_api(request: Request) -> JSONResponse:
     except Exception as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
 
-    if not req.client_name.strip():
+    if req.raw_patent_list.strip() or req.patent_numbers:
+        combined = "\n".join(req.patent_numbers) + "\n" + req.raw_patent_list
+        parsed = parse_patent_number_list(combined)
+        if not parsed:
+            return JSONResponse(
+                {
+                    "error": (
+                        "No valid utility patent publication numbers detected. "
+                        "Paste numbers such as WO2025110491A1, EP 4200317 A1, or US 2024/0123456 A1."
+                    )
+                },
+                status_code=400,
+            )
+        req.patent_numbers = parsed[:150]
+        req.sample_size = len(req.patent_numbers)
+        if not req.client_name.strip():
+            req.client_name = f"Patent Batch ({len(req.patent_numbers)} Jobs)"
+    elif not req.client_name.strip():
         return JSONResponse({"error": "Client name is required."}, status_code=400)
 
     job = job_manager.start_job(req)
@@ -216,6 +240,7 @@ routes = [
     Route("/api/settings/test-epo", test_epo_connection_api, methods=["POST"]),
     Route("/api/cache/clear", clear_cache_api, methods=["POST"]),
     Route("/api/applicants/search", search_applicants_api, methods=["GET"]),
+    Route("/api/patents/parse", parse_patents_api, methods=["POST"]),
     Route("/api/jobs", list_jobs_api, methods=["GET"]),
     Route("/api/jobs", create_job_api, methods=["POST"]),
     Route("/api/jobs/upload", create_upload_job_api, methods=["POST"]),

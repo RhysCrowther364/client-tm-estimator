@@ -301,6 +301,35 @@ class PatentTMEstimatorTests(unittest.TestCase):
         )
         self.assertTrue(_is_substantive_patent_doc(full_spec))
 
+    def test_paste_patent_job_list_parsing_and_api(self) -> None:
+        from app.patent_sources import parse_patent_number_list
+
+        pasted_excel_job_sheet = (
+            "Job ID\tPatent Ref\tDate\tLang\n"
+            "RWS-10421\tWO 2025/110491 A1\t2025-09-12\tEN>DE\n"
+            "RWS-10422\tEP 4 200 317\t2025-09-14\tEN>FR\n"
+            "RWS-10423\tUS 11,912,345 B2\t2025-09-18\tEN>JA\n"
+            "RWS-10424\tDE 10 2023 105 432 A1, KR 10-2025-0012680 A\n"
+            "RWS-10425\thttps://patents.google.com/patent/EP4200317A1/en\n"
+            "RWS-10426\tCA241656S\n"  # Design anomaly — must be skipped!
+        )
+        parsed = parse_patent_number_list(pasted_excel_job_sheet)
+        self.assertEqual(
+            parsed,
+            [
+                "WO2025110491A1",
+                "EP4200317A1",  # Upgraded from bare 'EP4200317' when 'EP4200317A1' appeared later, deduplicated!
+                "US11912345B2",
+                "DE102023105432A1",
+                "KR20250012680A",
+            ],
+        )
+
+        with TestClient(app) as client:
+            resp = client.post("/api/patents/parse", json={"raw_text": pasted_excel_job_sheet})
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.json()["count"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

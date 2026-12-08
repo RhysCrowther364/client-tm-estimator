@@ -395,6 +395,7 @@ input[type="text"],
 input[type="password"],
 input[type="number"],
 input[type="file"],
+textarea,
 select {
   padding: 10px 13px;
   border: 1.5px solid #cfcdd9;
@@ -407,11 +408,62 @@ select {
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 
+textarea {
+  resize: vertical;
+  min-height: 132px;
+  line-height: 1.5;
+  font-family: "Consolas", "SFMono-Regular", Menlo, monospace;
+  font-size: 13px;
+}
+
 input:focus,
+textarea:focus,
 select:focus {
   outline: none;
   border-color: var(--rws-galaxy);
   box-shadow: 0 0 0 3px rgba(56, 0, 107, 0.13);
+}
+
+.paste-label-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.paste-count-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 700;
+  background: #ede9f7;
+  color: var(--rws-galaxy);
+}
+
+.paste-count-badge.ready {
+  background: rgba(230, 0, 80, 0.12);
+  color: var(--rws-pink);
+}
+
+.paste-preview-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.paste-chip {
+  font-family: "Consolas", monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: #f4f2fa;
+  border: 1px solid #dcd6ee;
+  color: var(--rws-galaxy);
 }
 
 input[type="range"] {

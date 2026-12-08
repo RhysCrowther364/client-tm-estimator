@@ -39,7 +39,8 @@ Outputs are generated in `release/`:
    - **Automatic Anomaly Exclusion**: Automatically filters out Industrial Designs / Design Patents (`CA...S`, `USD...S1`, `CN...S`, `KR30...`), Plant Patents (`P` / `USPP...`), search-report/title-page notices (`A3`, `A4`, `A8`, `A9`), and non-full-text stubs (`< 250` words) so only genuine full-text utility specifications enter the TM simulation.
    - **Google Patents Live Engine**: Also works standalone with zero API keys (single-call family-grouped search + polite rate-paced waves), and serves as an automatic backup if EPO OPS quota is ever reached.
    - **45-Day Local SQLite Cache (`data/patent_cache.db`)**: Stores fetched specifications locally to conserve EPO OPS weekly quota and make repeat client runs execute in `< 0.1s`.
-   - Also supports **Direct Patent Number Pasting** (`EP4200317A1, WO2025110491A1`), **Direct File Upload** (`.zip`, `.docx`, `.xml`, `.html`, `.txt`), and **Instant Offline Demo Portfolios**.
+   - **Paste Patent / Job List Tab**: Paste a multi-line or Excel-copied list of patent publication numbers (e.g., `WO 2025/110491 A1`, `EP 4 200 317 A1`, `US 11,912,345 B2`, bare numbers, or patent URLs) from an RFP or historical RWS job sheet to load and assess all listed specifications automatically without uploading files.
+   - Also supports **Direct File Upload** (`.zip`, `.docx`, `.xml`, `.html`, `.txt`) and **Instant Offline Demo Portfolios**.
 
 2. **Sequential Rolling TM Engine (Trados Studio 2022 Match Bands)**
    - Sorts patents **chronologically (`oldest -> newest`)** starting from a Blank TM on Patent #1.

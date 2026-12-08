@@ -142,17 +142,19 @@ class JobManager:
 
     def start_job(self, req: JobCreateRequest) -> AnalysisJob:
         now = dt.datetime.now(dt.timezone.utc).isoformat()
+        effective_size = len(req.patent_numbers) if req.patent_numbers else req.sample_size
         job = AnalysisJob(
             id=uuid.uuid4().hex[:10],
-            client_name=req.client_name.strip(),
+            client_name=req.client_name.strip() or "Patent List Portfolio",
             applicant_variants=req.applicant_variants,
+            patent_numbers=req.patent_numbers,
             language=req.language.upper(),
-            sample_size=req.sample_size,
+            sample_size=effective_size,
             data_source_requested=req.data_source,
             include_rte=req.include_rte,
             status="queued",
             progress_current=0,
-            progress_total=req.sample_size,
+            progress_total=effective_size,
             progress_message="Initializing background worker...",
             created_at=now,
         )
@@ -218,7 +220,15 @@ class JobManager:
             docs: list[PatentDocument] = []
             req_src = job.data_source_requested
 
-            if req_src == "demo":
+            is_pasted_list = bool(job.patent_numbers) or bool(_parse_direct_pub_numbers(job.client_name))
+            if is_pasted_list:
+                job.progress_message = (
+                    f"Loading {len(job.patent_numbers) or job.sample_size} pasted patent specifications "
+                    f"for {job.client_name}..."
+                )
+                self._broadcast(job)
+
+            if req_src == "demo" and not is_pasted_list:
                 job.data_source_used = f"Demo Corpus ({demo_profile.title()})"
                 docs = await asyncio.to_thread(
                     generate_demo_portfolio, job.client_name, job.sample_size, demo_profile
@@ -228,20 +238,29 @@ class JobManager:
             ):
                 epo = EPOOPSClient(settings.epo_ops_key, settings.epo_ops_secret)
                 try:
-                    job.data_source_used = "EPO OPS v3.2 (1 per INPADOC Family)"
+                    job.data_source_used = (
+                        "Pasted Patent List (EPO OPS v3.2)"
+                        if is_pasted_list
+                        else "EPO OPS v3.2 (1 per INPADOC Family)"
+                    )
                     docs = await epo.fetch_patents(
                         client_name=job.client_name,
                         applicant_variants=job.applicant_variants,
                         sample_size=job.sample_size,
                         language=job.language,
                         on_progress=_fetch_progress,
+                        patent_numbers=job.patent_numbers or None,
                     )
                 except Exception as epo_err:
                     if req_src == "epo_ops":
                         raise
                     # Auto-fallback to Google Patents if EPO OPS credentials fail or quota exceeded
                     gp = GooglePatentsClient()
-                    job.data_source_used = "Google Patents Live (EPO Fallback)"
+                    job.data_source_used = (
+                        "Pasted Patent List (Google Patents)"
+                        if is_pasted_list
+                        else "Google Patents Live (EPO Fallback)"
+                    )
                     job.progress_message = f"EPO OPS unavailable ({epo_err}); switching to live Google Patents..."
                     self._broadcast(job)
                     docs = await gp.fetch_patents(
@@ -250,13 +269,13 @@ class JobManager:
                         sample_size=job.sample_size,
                         language=job.language,
                         on_progress=_fetch_progress,
+                        patent_numbers=job.patent_numbers or None,
                     )
             else:
                 gp = GooglePatentsClient()
-                is_direct_list = bool(_parse_direct_pub_numbers(job.client_name))
                 job.data_source_used = (
-                    "Direct Patent List (Google Patents)"
-                    if is_direct_list
+                    "Pasted Patent List (Google Patents)"
+                    if is_pasted_list
                     else "Google Patents Live (1 per Family)"
                 )
                 docs = await gp.fetch_patents(
@@ -265,6 +284,7 @@ class JobManager:
                     sample_size=job.sample_size,
                     language=job.language,
                     on_progress=_fetch_progress,
+                    patent_numbers=job.patent_numbers or None,
                 )
 
             if not docs:
