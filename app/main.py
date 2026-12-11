@@ -1,8 +1,12 @@
 """Starlette + SSE web application for the Patent TM Suitability & Savings Estimator."""
 from __future__ import annotations
 
+import os
 import re
+from urllib.parse import urlsplit
+
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
@@ -252,5 +256,57 @@ routes = [
     Mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static"),
 ]
 
-app = Starlette(debug=False, routes=routes)
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _allowed_hostnames() -> set[str]:
+    allowed = set(_LOOPBACK_HOSTS)
+    configured = (os.environ.get("HOST") or "").strip().lower()
+    if configured and configured not in ("0.0.0.0", "::"):
+        allowed.add(configured)
+    return allowed
+
+
+class LocalOriginGuardMiddleware:
+    """Protects the unauthenticated local API from other websites open in the same browser.
+
+    - Rejects requests whose Host header is not a loopback/configured host (blocks DNS-rebinding attacks).
+    - Rejects state-changing requests (POST/PUT/PATCH/DELETE) whose Origin is a different site (blocks CSRF via
+      'simple' text/plain or multipart form posts, which browsers send cross-site without a CORS preflight).
+    """
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        host_header = headers.get("host", "")
+        allowed = _allowed_hostnames()
+        host_name = (urlsplit(f"//{host_header}").hostname or "").lower() if host_header else ""
+        if host_name and host_name not in allowed and os.environ.get("HOST", "") not in ("0.0.0.0", "::"):
+            await JSONResponse({"error": "Host not allowed."}, status_code=403)(scope, receive, send)
+            return
+
+        if scope.get("method", "GET").upper() not in _SAFE_METHODS:
+            origin = headers.get("origin")
+            if origin is not None:
+                o = urlsplit(origin)
+                if origin == "null" or o.netloc.lower() != host_header.lower():
+                    await JSONResponse({"error": "Cross-origin request blocked."}, status_code=403)(
+                        scope, receive, send
+                    )
+                    return
+            elif headers.get("sec-fetch-site") == "cross-site":
+                await JSONResponse({"error": "Cross-origin request blocked."}, status_code=403)(scope, receive, send)
+                return
+
+        await self.app(scope, receive, send)
+
+
+app = Starlette(debug=False, routes=routes, middleware=[Middleware(LocalOriginGuardMiddleware)])
 

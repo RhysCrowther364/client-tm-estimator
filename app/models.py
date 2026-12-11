@@ -1,14 +1,38 @@
 """Data models for Patent TM Estimation jobs, patent documents, and analysis results."""
 from __future__ import annotations
 
+import re
 from typing import Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+_DATE_DMY_RE = re.compile(r"^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$")
+_DATE_COMPACT_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
+_DATE_ISO_RE = re.compile(r"^(\d{4})[./-](\d{1,2})[./-](\d{1,2})(?:[T ].*)?$")
+
+
+def normalize_pub_date(raw_date: str) -> str:
+    """Normalize DD.MM.YYYY, DD/MM/YYYY, YYYYMMDD, YYYY-MM-DD (optionally with a time part) into ISO YYYY-MM-DD.
+    Returns "" for empty input and the stripped input unchanged if it is not a recognised date."""
+    s = (raw_date or "").strip()
+    if not s:
+        return ""
+    m = _DATE_DMY_RE.match(s)
+    if m:
+        return f"{int(m.group(3)):04d}-{int(m.group(2)):02d}-{int(m.group(1)):02d}"
+    m = _DATE_COMPACT_RE.match(s)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    m = _DATE_ISO_RE.match(s)
+    if m:
+        return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    return s
 
 
 class PatentDocument(BaseModel):
     pub_number: str
     family_id: str
-    pub_date: str = ""  # YYYY-MM-DD or YYYYMMDD
+    # Always stored as ISO YYYY-MM-DD (see validator) so chronological sorting is correct across EPO / Google / uploads
+    pub_date: str = ""
     title: str = ""
     applicant: str = ""
     language: str = "EN"
@@ -18,6 +42,11 @@ class PatentDocument(BaseModel):
     # Preserved table cells (list of cell text strings) when extracted from XML/HTML
     table_cells: list[str] = Field(default_factory=list)
     source_url: str = ""
+
+    @field_validator("pub_date", mode="before")
+    @classmethod
+    def _normalize_date(cls, v: object) -> str:
+        return normalize_pub_date(str(v) if v is not None else "")
 
 
 class RTEBreakdown(BaseModel):

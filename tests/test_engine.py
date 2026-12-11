@@ -121,7 +121,7 @@ class PatentTMEstimatorTests(unittest.TestCase):
         job_ko = job.model_copy(update={"id": "testjobko", "client_name": "CJ CheilJedang (씨제이제일제당)"})
         job_manager._jobs_cache["testjobko"] = job_ko
         try:
-            with TestClient(app) as client:
+            with TestClient(app, base_url="http://127.0.0.1") as client:
                 resp = client.get("/api/jobs/testjobko/report.pdf?include_rte=true")
                 self.assertEqual(resp.status_code, 200)
                 self.assertEqual(resp.headers["content-type"], "application/pdf")
@@ -242,7 +242,7 @@ class PatentTMEstimatorTests(unittest.TestCase):
             stats = get_cache_stats()
             self.assertGreaterEqual(stats["cached_patents"], 1)
 
-            with TestClient(app) as client:
+            with TestClient(app, base_url="http://127.0.0.1") as client:
                 s_resp = client.get("/api/settings")
                 self.assertEqual(s_resp.status_code, 200)
                 self.assertGreaterEqual(s_resp.json()["cached_patents"], 1)
@@ -325,7 +325,7 @@ class PatentTMEstimatorTests(unittest.TestCase):
             ],
         )
 
-        with TestClient(app) as client:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
             resp = client.post("/api/patents/parse", json={"raw_text": pasted_excel_job_sheet})
             self.assertEqual(resp.status_code, 200)
             self.assertEqual(resp.json()["count"], 5)

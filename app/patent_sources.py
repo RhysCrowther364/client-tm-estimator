@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup
 import httpx
 
 from app.config import AppSettings
-from app.models import ApplicantSearchResponse, ApplicantVariant, PatentDocument
+from app.models import ApplicantSearchResponse, ApplicantVariant, PatentDocument, normalize_pub_date
 from app.segmentation import count_ms_word
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -200,7 +200,65 @@ def _is_substantive_patent_doc(doc: Optional[PatentDocument], min_words: int = M
     combined = "\n".join(
         p for p in (doc.title, doc.abstract_text, doc.description_text, doc.claims_text) if p
     )
-    return count_ms_word(combined) >= min_words
+    if count_ms_word(combined) < min_words:
+        return False
+    # Reject documents whose body text is not in the requested language (e.g. a German-language EP description
+    # in an English run), so foreign text never enters the TM simulation
+    body = (doc.description_text or "").strip() or (doc.claims_text or "").strip()
+    return text_matches_language(body, doc.language or "EN")
+
+
+# ------------------------------------------------------------------------------
+# Lightweight, deterministic language check (script ratios for CJK/KO, stopword counts for Latin languages)
+# ------------------------------------------------------------------------------
+_HANGUL_RE = re.compile(r"[가-힯]")
+_KANA_RE = re.compile(r"[぀-ヿ]")
+_HAN_RE = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
+_LATIN_WORD_RE = re.compile(r"[a-zà-ÿ]+", re.IGNORECASE)
+_STOPWORDS = {
+    "EN": {"the", "and", "of", "to", "in", "is", "for", "with", "that", "be", "are", "by", "as", "which",
+           "or", "an", "from", "this", "on", "wherein"},
+    "DE": {"der", "die", "das", "und", "ist", "mit", "von", "zu", "den", "des", "eine", "ein", "im", "für",
+           "auf", "wird", "werden", "nicht", "sich", "oder"},
+    "FR": {"le", "les", "et", "des", "du", "est", "une", "dans", "pour", "par", "qui", "sur", "être", "sont",
+           "au", "avec", "ou", "ce", "cette", "selon"},
+    "ES": {"el", "los", "las", "y", "del", "en", "es", "una", "por", "para", "con", "se", "al", "como", "más",
+           "o", "su", "lo", "según", "dicho"},
+}
+_LANG_CHECK_MIN_LATIN_WORDS = 60
+
+
+def detect_text_language(text: str) -> str:
+    """Best-guess language code (EN/DE/FR/ES/JA/ZH/KO) of a text sample, or "" if undetermined."""
+    sample = (text or "")[:6000]
+    if not sample.strip():
+        return ""
+    n_hangul = len(_HANGUL_RE.findall(sample))
+    n_kana = len(_KANA_RE.findall(sample))
+    n_han = len(_HAN_RE.findall(sample))
+    latin_words = [w.lower() for w in _LATIN_WORD_RE.findall(sample)]
+    n_letters = n_hangul + n_kana + n_han + sum(len(w) for w in latin_words)
+    if n_letters == 0:
+        return ""
+    if n_hangul / n_letters > 0.2:
+        return "KO"
+    if n_kana / n_letters > 0.02:
+        return "JA"
+    if n_han / n_letters > 0.2:
+        return "ZH"
+    if len(latin_words) < _LANG_CHECK_MIN_LATIN_WORDS:
+        return ""
+    scores = {lang: sum(1 for w in latin_words if w in sw) for lang, sw in _STOPWORDS.items()}
+    best_lang, best_score = max(scores.items(), key=lambda kv: kv[1])
+    if best_score < 5:
+        return ""
+    return best_lang
+
+
+def text_matches_language(text: str, language: str) -> bool:
+    """True if the text appears to be in `language`, or if the language cannot be determined (benefit of doubt)."""
+    detected = detect_text_language(text)
+    return not detected or detected == (language or "EN").upper()
 
 
 def _extract_gp_family_id(pat_obj: dict) -> str:
@@ -270,6 +328,38 @@ def _extract_bs4_section_with_tables(section_el) -> tuple[str, list[str]]:
 # ==============================================================================
 # 1. EPO Open Patent Services (OPS v3.2) Provider
 # ==============================================================================
+
+def _extract_section_in_language(soup, endpoint: str, lang_low: str) -> tuple[str, list[str]]:
+    """Return (text, table_cells) of the OPS <description>/<claims> element in the requested language.
+    Never falls back to another language: if only e.g. a German description exists in an English run,
+    returns ("", []) so the caller tries the hybrid Google Patents fallback or skips the document."""
+    lang_low = (lang_low or "en").lower()
+    for tag in soup.find_all(endpoint):
+        tag_lang = (tag.get("lang") or "").strip().lower()
+        if tag_lang == lang_low:
+            return _extract_bs4_section_with_tables(tag)
+    for tag in soup.find_all(endpoint):
+        if (tag.get("lang") or "").strip():
+            continue  # explicitly tagged with a different language
+        txt, cells = _extract_bs4_section_with_tables(tag)
+        if text_matches_language(txt, lang_low.upper()):
+            return txt, cells
+    return "", []
+
+
+# Publication-date windows (in months back from today) searched in turn for applicant runs
+_RECENT_WINDOWS_MONTHS = (3, 6, 12, 24, 72)
+
+
+def _recent_pd_thresholds(today, windows_months: tuple[int, ...] = _RECENT_WINDOWS_MONTHS) -> list[str]:
+    """Return CQL 'pd>=' thresholds (YYYYMMDD) for progressively wider recent publication windows."""
+    import datetime as dt
+
+    return [
+        (today - dt.timedelta(days=round(months * 30.44))).strftime("%Y%m%d")
+        for months in windows_months
+    ]
+
 
 class EPOOPSClient:
     """Official EPO OPS v3.2 REST client with OAuth2 client-credentials authentication,
@@ -441,12 +531,11 @@ class EPOOPSClient:
             or_clauses = " OR ".join(f'pa all "{n}"' for n in clean_names[:5])
             office_cql = self._EPO_OFFICE_CQL.get(lang_up, self._EPO_OFFICE_CQL["EN"])
             base_cql = f"({or_clauses}) AND {office_cql}"
-            current_year = dt.date.today().year
-            cql_tiers = [
-                f"{base_cql} AND pd>={current_year - 2}",
-                f"{base_cql} AND pd>={current_year - 6}",
-                base_cql,
-            ]
+            # OPS does not return search hits in date order, so a wide window gives an arbitrary slice of the
+            # applicant's filings. Search progressively wider publication-date windows instead, stopping as soon as
+            # enough candidates are collected, so the sample is drawn from the most recent publications.
+            cql_tiers = [f"{base_cql} AND pd>={since}" for since in _recent_pd_thresholds(dt.date.today())]
+            cql_tiers.append(base_cql)
 
         candidates: list[dict] = []
         seen_keys: set[str] = set()
@@ -553,7 +642,7 @@ class EPOOPSClient:
                         })
 
             # Sort newest first and iterate until effective_target substantive full-text utility patents are gathered
-            candidates.sort(key=lambda x: x["pub_date"], reverse=True)
+            candidates.sort(key=lambda x: normalize_pub_date(x["pub_date"]), reverse=True)
 
             gp_fallback = GooglePatentsClient()
             gp_http: Optional[httpx.AsyncClient] = None
@@ -656,11 +745,8 @@ class EPOOPSClient:
 
             xml_bytes = ET.tostring(root, encoding="unicode")
             soup = BeautifulSoup(xml_bytes, "xml")
-            target_tag = soup.find(endpoint, attrs={"lang": lang_low.upper()}) or soup.find(
-                endpoint, attrs={"lang": lang_low}
-            ) or soup.find(endpoint)
-            if target_tag:
-                txt, cells = _extract_bs4_section_with_tables(target_tag)
+            txt, cells = _extract_section_in_language(soup, endpoint, lang_low)
+            if txt or cells:
                 if endpoint == "description":
                     desc_txt = txt
                 else:
@@ -933,7 +1019,7 @@ class GooglePatentsClient:
             )
 
         # Sort newest first so we pull the most recent N patent families
-        candidates.sort(key=lambda c: c.get("pub_date") or "", reverse=True)
+        candidates.sort(key=lambda c: normalize_pub_date(c.get("pub_date") or ""), reverse=True)
 
         return await self._download_candidates_paced(
             candidates=candidates,
@@ -1161,6 +1247,13 @@ class GooglePatentsClient:
         desc_el = soup.find("section", attrs={"itemprop": "description"})
         claims_el = soup.find("section", attrs={"itemprop": "claims"})
 
+        # Google Patents shows its own machine translation for foreign-language documents, keeping the original
+        # wording in hidden 'google-src-text' spans. MT output is not representative source text for a TM
+        # simulation, so skip machine-translated pages entirely.
+        for sec in (desc_el, claims_el):
+            if sec is not None and sec.find("span", class_="google-src-text") is not None:
+                return None
+
         # Strip boilerplate section headers ("Abstract", "Description", "Claims") injected by Google Patents HTML
         for sec in (abst_el, desc_el, claims_el):
             if sec:
@@ -1192,23 +1285,11 @@ class GooglePatentsClient:
 # ==============================================================================
 
 def _normalize_pub_date(raw_date: str, fallback_idx: int) -> str:
-    """Normalize DD.MM.YYYY, DD/MM/YYYY, YYYYMMDD, or YYYY-MM-DD into sortable ISO YYYY-MM-DD."""
-    s = (raw_date or "").strip()
+    """Normalize an uploaded file's date into ISO YYYY-MM-DD (see models.normalize_pub_date).
+    Undated uploads get a synthetic date that preserves upload order."""
+    s = normalize_pub_date(raw_date)
     if not s:
         return f"2026-01-{min(fallback_idx, 28):02d}"
-    # DD.MM.YYYY or DD/MM/YYYY
-    m_dmy = re.match(r"^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$", s)
-    if m_dmy:
-        d, m, y = int(m_dmy.group(1)), int(m_dmy.group(2)), int(m_dmy.group(3))
-        return f"{y:04d}-{m:02d}-{d:02d}"
-    # YYYYMMDD
-    m_compact = re.match(r"^(\d{4})(\d{2})(\d{2})$", s)
-    if m_compact:
-        return f"{m_compact.group(1)}-{m_compact.group(2)}-{m_compact.group(3)}"
-    # YYYY-MM-DD
-    m_iso = re.match(r"^(\d{4})[./-](\d{1,2})[./-](\d{1,2})$", s)
-    if m_iso:
-        return f"{int(m_iso.group(1)):04d}-{int(m_iso.group(2)):02d}-{int(m_iso.group(3)):02d}"
     return s
 
 

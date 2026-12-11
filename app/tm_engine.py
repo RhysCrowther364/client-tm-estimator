@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import heapq
 import re
 from typing import Callable, Optional
 
-from rapidfuzz import fuzz
+from rapidfuzz.distance import Indel
 
 from app.config import AppSettings
 from app.models import JobSummary, PatentAnalysisRow, PatentDocument
@@ -16,6 +17,22 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _NUM_PLACEABLE_RE = re.compile(r"\b\d+(?:[.,]\d+)*\b")
 _WORD_TOK_RE = re.compile(r"[^\W_]{2,}", re.UNICODE)
 
+# Fuzzy-scoring tokens: one token per unspaced CJK character, per word (letters/digits), or per punctuation mark.
+# Scoring on word tokens (not characters) keeps a one-word change in a 10-word sentence near 90%, as Trados does,
+# instead of ~98% under character-level similarity.
+_FUZZY_TOKEN_RE = re.compile(
+    r"[぀-ヿ㐀-䶿一-鿿豈-﫿]|[^\W_]+|[^\w\s]",
+    re.UNICODE,
+)
+
+# Number/case-only differences ("skeleton" matches) score 98% both against the TM and within the current file.
+# Applied to segments of ANY length (incl. number-only segments such as "[0012]" paragraph tags) so the first
+# patent and later patents are treated the same way. Raise this to e.g. 4 to stop short segments getting the 98% credit.
+SKELETON_MATCH_MIN_WORDS = 1
+
+# Max number of TM candidates fully scored per query segment
+_MAX_CANDIDATES = 80
+
 
 def _normalize_exact(seg: str) -> str:
     return _WHITESPACE_RE.sub(" ", seg.strip())
@@ -25,6 +42,10 @@ def _normalize_skeleton(seg: str) -> str:
     """Lowercase + collapse numbers to placeable token to catch Trados 98-99% auto-substitution matches."""
     s = _WHITESPACE_RE.sub(" ", seg.strip().lower())
     return _NUM_PLACEABLE_RE.sub("#", s)
+
+
+def _fuzzy_tokens(norm_lower: str) -> list[str]:
+    return _FUZZY_TOKEN_RE.findall(norm_lower)
 
 
 def _extract_index_features(norm_lower: str) -> set[str]:
@@ -43,14 +64,12 @@ class RollingTMEngine:
     def __init__(self, settings: Optional[AppSettings] = None) -> None:
         self.settings = settings or AppSettings()
         self.exact_tm: set[str] = set()
-        # Context store: (prev_exact, curr_exact) for 101% Context Match tracking (merged into 100% TM Match band)
-        self.context_pairs: set[tuple[str, str]] = set()
-        # Skeleton -> list of exact strings (for instant 98-99% placeable/case match check)
+        # Skeleton -> first exact string seen (for instant 98% placeable/case match check)
         self.skeleton_map: dict[str, str] = {}
-        # Corpus list for fuzzy matching
+        # Corpus lists for fuzzy matching
         self.tm_segments: list[str] = []
-        self.tm_lower: list[str] = []
-        self.tm_lengths: list[int] = []
+        self.tm_tokens: list[list[str]] = []
+        self.tm_tok_lengths: list[int] = []
         # Inverted feature index: feature -> list of segment indices
         self.inv_index: dict[str, list[int]] = defaultdict(list)
 
@@ -68,18 +87,23 @@ class RollingTMEngine:
             return 100
 
         # 2. O(1) number/case placeable skeleton match -> Trados applies 1-2% auto-substitution/formatting penalty -> 98%
-        if skel_seg in self.skeleton_map:
+        if (
+            skel_seg in self.skeleton_map
+            and count_trados_studio(exact_seg) >= SKELETON_MATCH_MIN_WORDS
+        ):
             return 98
 
         q_low = exact_seg.lower()
-        q_len = len(q_low)
+        q_toks = _fuzzy_tokens(q_low)
+        q_len = len(q_toks)
         if q_len == 0:
             return 0
 
-        # Length bounds required for >= 50% normalized Indel/Levenshtein similarity:
+        # Token-length bounds required for >= 50% normalized Indel similarity:
         # ratio = 2*M / (L1 + L2) >= 0.50  ==>  L1/3 <= L2 <= 3*L1
-        min_len = max(1, q_len // 3)
+        min_len = max(1, -(-q_len // 3))
         max_len = q_len * 3
+        lengths = self.tm_tok_lengths
 
         feats = _extract_index_features(q_low)
         cand_hits: dict[int, int] = defaultdict(int)
@@ -93,51 +117,48 @@ class RollingTMEngine:
                     cand_hits[idx] += 1
 
         if cand_hits:
-            # Rank top 80 candidates by shared features
-            top_indices = sorted(cand_hits.keys(), key=lambda i: cand_hits[i], reverse=True)[:80]
+            # Drop length-incompatible segments BEFORE ranking, so long segments that merely share many words
+            # cannot crowd the genuine best match out of the shortlist.
+            eligible = [i for i in cand_hits if min_len <= lengths[i] <= max_len]
+            top_indices = heapq.nlargest(_MAX_CANDIDATES, eligible, key=cand_hits.__getitem__)
         else:
-            # For very short segments without 3+ char word tokens, scan length-compatible subset (capped)
-            top_indices = [
-                i for i, ln in enumerate(self.tm_lengths) if min_len <= ln <= max_len
-            ][:80]
+            # For very short segments without 2+ char word tokens, scan the most recent length-compatible segments
+            top_indices = [i for i in range(len(lengths) - 1, -1, -1) if min_len <= lengths[i] <= max_len][
+                :_MAX_CANDIDATES
+            ]
 
         best = 0.0
         for idx in top_indices:
-            ln = self.tm_lengths[idx]
-            if ln < min_len or ln > max_len:
-                continue
-            # RapidFuzz fuzz.ratio computes 100 * (1 - IndelDistance / (L1 + L2)), closely matching Trados character/token edit similarity
-            score = fuzz.ratio(q_low, self.tm_lower[idx], score_cutoff=max(50.0, best))
-            if score > best:
-                best = score
-                if best >= 99.0:
+            cutoff = max(0.5, best)
+            sim = Indel.normalized_similarity(q_toks, self.tm_tokens[idx], score_cutoff=cutoff)
+            if sim > best:
+                best = sim
+                if best >= 0.99:
                     break
 
-        int_score = int(best)
+        int_score = int(round(best * 100, 6))
         # If case-insensitive matched 100% while exact didn't, apply Trados 1% case/formatting penalty -> 99%
         if int_score >= 100:
             int_score = 99
         return int_score
 
-    def _add_segment_to_tm(self, exact_seg: str, prev_exact: str = "") -> None:
-        if prev_exact:
-            self.context_pairs.add((prev_exact, exact_seg))
+    def _add_segment_to_tm(self, exact_seg: str) -> None:
         if exact_seg in self.exact_tm:
             return
 
         idx = len(self.tm_segments)
         low = exact_seg.lower()
         skel = _normalize_skeleton(exact_seg)
+        toks = _fuzzy_tokens(low)
 
         self.exact_tm.add(exact_seg)
         self.skeleton_map.setdefault(skel, exact_seg)
         self.tm_segments.append(exact_seg)
-        self.tm_lower.append(low)
-        self.tm_lengths.append(len(low))
+        self.tm_tokens.append(toks)
+        self.tm_tok_lengths.append(len(toks))
 
         for feat in _extract_index_features(low):
             self.inv_index[feat].append(idx)
-
     def analyze_and_update(self, doc: PatentDocument, sequence_index: int) -> PatentAnalysisRow:
         """Analyze one patent against the current TM, then update the TM with its segments."""
         # Full text for MS Word count (Title + Abstract + Description + Claims + Table Cells)
@@ -187,7 +208,8 @@ class RollingTMEngine:
             else:
                 score = self._best_fuzzy_score(exact, skel)
                 # Internal skeleton match (e.g. "The compound of claim 1, wherein..." vs "The compound of claim 2, wherein...")
-                if score < 98 and skel in seen_in_doc_skel and seg_words >= 4:
+                # Same SKELETON_MATCH_MIN_WORDS rule as the TM-level skeleton check in _best_fuzzy_score
+                if score < 98 and skel in seen_in_doc_skel and seg_words >= SKELETON_MATCH_MIN_WORDS:
                     score = 98
 
                 if score >= 100:
@@ -229,10 +251,8 @@ class RollingTMEngine:
         rte_breakdown = analyze_patent_rte(doc, total_words_word=words_word)
 
         # Commit patent's segments to the rolling TM for subsequent patents
-        prev = ""
         for exact in normalized_doc_segments:
-            self._add_segment_to_tm(exact, prev_exact=prev)
-            prev = exact
+            self._add_segment_to_tm(exact)
 
         return PatentAnalysisRow(
             sequence_index=sequence_index,
@@ -288,6 +308,9 @@ def compute_job_summary(rows: list[PatentAnalysisRow], include_rte: bool = False
     total_rte_words = sum(r.rte.total_rte_words for r in rows)
     total_rte_tables = sum(r.rte.table_whole_numbers for r in rows)
     total_rte_nmr = sum(r.rte.nmr_words for r in rows)
+    # NOTE: RTE % is relative to the MS Word count, while TM saving % is relative to the Studio count, and RTE words
+    # (e.g. number-only table cells) are already discounted inside the TM match bands. Do NOT add the two
+    # percentages together to get a combined saving — that would double count.
     potential_rte_pct = (total_rte_words / total_words_word) if total_words_word > 0 else 0.0
 
     return JobSummary(
@@ -323,7 +346,8 @@ def run_rolling_simulation(
 ) -> tuple[list[PatentAnalysisRow], JobSummary]:
     """Sort patents chronologically (oldest -> newest) and execute sequential TM building."""
     # Sort oldest -> newest so TM develops over time naturally
-    ordered = sorted(patents, key=lambda d: (d.pub_date or "00000000", d.pub_number))
+    # pub_date is normalised to ISO YYYY-MM-DD by PatentDocument's validator, so string order == date order
+    ordered = sorted(patents, key=lambda d: (d.pub_date or "0000-00-00", d.pub_number))
 
     engine = RollingTMEngine(settings=settings)
     rows: list[PatentAnalysisRow] = []

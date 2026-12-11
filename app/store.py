@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import sqlite3
 import uuid
+from contextlib import closing
 from typing import AsyncGenerator, Optional
 
 from app.config import DATA_DIR, load_settings
@@ -21,6 +23,14 @@ from app.tm_engine import compute_job_summary, run_rolling_simulation
 DB_PATH = DATA_DIR / "jobs.db"
 
 
+def _payload_is_final(payload: str) -> bool:
+    """True if a broadcast job snapshot has a terminal status (parsed, not substring-matched)."""
+    try:
+        return json.loads(payload).get("status") in ("completed", "failed")
+    except (ValueError, AttributeError):
+        return False
+
+
 class JobManager:
     """Manages SQLite-backed analysis jobs and broadcasts real-time updates to connected browsers."""
 
@@ -29,10 +39,13 @@ class JobManager:
         self._init_db()
         self._jobs_cache: dict[str, AnalysisJob] = {}
         self._subscribers: dict[str, set[asyncio.Queue]] = {}
+        # Strong references to running job tasks: asyncio only keeps weak references, so an unreferenced task
+        # can be garbage-collected mid-run
+        self._tasks: set[asyncio.Task] = set()
         self._load_existing_jobs()
 
     def _init_db(self) -> None:
-        with sqlite3.connect(DB_PATH) as conn:
+        with closing(sqlite3.connect(DB_PATH)) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS jobs (
@@ -45,7 +58,7 @@ class JobManager:
             conn.commit()
 
     def _load_existing_jobs(self) -> None:
-        with sqlite3.connect(DB_PATH) as conn:
+        with closing(sqlite3.connect(DB_PATH)) as conn:
             cur = conn.execute("SELECT payload_json FROM jobs ORDER BY created_at DESC LIMIT 100")
             for (payload_json,) in cur.fetchall():
                 try:
@@ -60,12 +73,18 @@ class JobManager:
 
     def _persist(self, job: AnalysisJob) -> None:
         self._jobs_cache[job.id] = job
-        with sqlite3.connect(DB_PATH) as conn:
+        with closing(sqlite3.connect(DB_PATH)) as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO jobs (id, created_at, payload_json) VALUES (?, ?, ?)",
                 (job.id, job.created_at, job.model_dump_json()),
             )
             conn.commit()
+
+    def _spawn(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
 
     def _broadcast(self, job: AnalysisJob) -> None:
         queues = self._subscribers.get(job.id)
@@ -73,10 +92,17 @@ class JobManager:
             return
         snapshot = job.model_dump_json()
         for q in list(queues):
-            try:
-                q.put_nowait(snapshot)
-            except asyncio.QueueFull:
-                pass
+            # If a slow client's queue is full, drop its OLDEST pending update rather than this one, so the latest
+            # state — including the final completed/failed snapshot that closes the stream — is always delivered
+            while True:
+                try:
+                    q.put_nowait(snapshot)
+                    break
+                except asyncio.QueueFull:
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
 
     def list_jobs(self) -> list[dict]:
         """Return lightweight job metadata sorted newest first for the sidebar history."""
@@ -107,7 +133,7 @@ class JobManager:
         if job_id not in self._jobs_cache:
             return False
         del self._jobs_cache[job_id]
-        with sqlite3.connect(DB_PATH) as conn:
+        with closing(sqlite3.connect(DB_PATH)) as conn:
             conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
             conn.commit()
         return True
@@ -134,8 +160,7 @@ class JobManager:
             while True:
                 payload = await q.get()
                 yield payload
-                parsed_status = '"status":"completed"' in payload or '"status":"failed"' in payload
-                if parsed_status:
+                if _payload_is_final(payload):
                     break
         finally:
             self._subscribers.get(job_id, set()).discard(q)
@@ -159,7 +184,7 @@ class JobManager:
             created_at=now,
         )
         self._persist(job)
-        asyncio.create_task(self._execute_job(job, req.demo_profile))
+        self._spawn(self._execute_job(job, req.demo_profile))
         return job
 
     def start_upload_job(
@@ -181,7 +206,7 @@ class JobManager:
             created_at=now,
         )
         self._persist(job)
-        asyncio.create_task(self._execute_upload_job(job, uploaded_files))
+        self._spawn(self._execute_upload_job(job, uploaded_files))
         return job
 
     async def _execute_upload_job(
